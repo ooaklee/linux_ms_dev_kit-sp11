@@ -359,6 +359,8 @@ struct g6ts {
 	struct touchscreen_properties pen_prop;
 	/* Serializes transport, initialization, recovery, and power changes. */
 	struct mutex io_lock;
+	/* Serializes PM/remove, including work cancellation and IRQ ownership. */
+	struct mutex pm_lock;
 	/* Serializes the Phase 84 IRQ enable depth across recovery and PM. */
 	struct mutex irq_state_lock;
 	struct gpio_desc *interrupt_gpio;
@@ -444,6 +446,8 @@ struct g6ts {
 	bool fatal_transport_error;
 	bool stopping;
 	bool quiescing;
+	/* Protected by pm_lock; owns the legacy suspend IRQ-disable depth. */
+	bool suspended;
 	bool heat_abi_enabled;
 	bool ipts_enabled;
 	bool parity_feedback_required;
@@ -4032,6 +4036,7 @@ static int g6ts_probe(struct spi_device *spi)
 				     "failed to get reset GPIO\n");
 
 	mutex_init(&ts->io_lock);
+	mutex_init(&ts->pm_lock);
 	mutex_init(&ts->irq_state_lock);
 	INIT_DELAYED_WORK(&ts->recovery_work, g6ts_recovery_work);
 #if IS_ENABLED(CONFIG_TOUCHSCREEN_MSHW0485_IPTSD)
@@ -4146,12 +4151,15 @@ static void g6ts_remove(struct spi_device *spi)
 	struct hid_device *hid;
 #endif
 
+	mutex_lock(&ts->pm_lock);
+	if (ts->stopping)
+		goto out_unlock;
 	WRITE_ONCE(ts->stopping, true);
 	WRITE_ONCE(ts->quiescing, true);
 	WRITE_ONCE(ts->mode_enabled, false);
 	if (ts->ipts_enabled)
 		g6ts_ipts_irq_disable_sync(ts);
-	else
+	else if (!ts->suspended)
 		disable_irq(ts->interrupt_irq);
 	cancel_delayed_work_sync(&ts->recovery_work);
 #if IS_ENABLED(CONFIG_TOUCHSCREEN_MSHW0485_IPTSD)
@@ -4170,6 +4178,8 @@ static void g6ts_remove(struct spi_device *spi)
 		hid_destroy_device(hid);
 #endif
 	(void)g6ts_power_off(ts);
+out_unlock:
+	mutex_unlock(&ts->pm_lock);
 }
 
 static int g6ts_suspend(struct device *dev)
@@ -4178,8 +4188,12 @@ static int g6ts_suspend(struct device *dev)
 #if IS_ENABLED(CONFIG_TOUCHSCREEN_MSHW0485_IPTSD)
 	struct hid_device *hid;
 #endif
-	int ret;
+	u8 power_state = HIDSPI_OFF;
+	int ret = 0;
 
+	mutex_lock(&ts->pm_lock);
+	if (ts->stopping || ts->suspended)
+		goto out_unlock;
 	WRITE_ONCE(ts->quiescing, true);
 	WRITE_ONCE(ts->mode_enabled, false);
 	if (ts->ipts_enabled)
@@ -4208,10 +4222,18 @@ static int g6ts_suspend(struct device *dev)
 #endif
 
 	mutex_lock(&ts->io_lock);
+	/* SET_POWER(OFF) completes on write; the device sends no response. */
+	ret = g6ts_dma_hidspi_output(ts, COMMAND_CONTENT,
+				     HIDSPI_SET_POWER_CMD_ID,
+				     &power_state, sizeof(power_state));
+	if (ret)
+		dev_warn(dev, "SET_POWER(OFF) failed: %d; cutting rails\n", ret);
 	ret = g6ts_power_off(ts);
 	if (ret) {
 		WRITE_ONCE(ts->quiescing, false);
 		ts->recovery_path = G6TS_RECOVERY_HARDWARE;
+	} else {
+		ts->suspended = true;
 	}
 	mutex_unlock(&ts->io_lock);
 
@@ -4222,29 +4244,33 @@ static int g6ts_suspend(struct device *dev)
 				      msecs_to_jiffies(G6TS_RECOVERY_DELAY_MS));
 	}
 
+out_unlock:
+	mutex_unlock(&ts->pm_lock);
 	return ret;
 }
 
 static int g6ts_resume(struct device *dev)
 {
 	struct g6ts *ts = dev_get_drvdata(dev);
-	int ret;
 
+	mutex_lock(&ts->pm_lock);
+	if (ts->stopping || !ts->suspended)
+		goto out_unlock;
 	mutex_lock(&ts->io_lock);
 	ts->fatal_transport_error = false;
 	ts->recovery_fail_streak = 0;
 	ts->recovery_path = G6TS_RECOVERY_HARDWARE;
-	ret = g6ts_power_on(ts);
-	if (!ret)
-		WRITE_ONCE(ts->quiescing, false);
+	WRITE_ONCE(ts->mode_enabled, false);
+	WRITE_ONCE(ts->quiescing, false);
+	ts->suspended = false;
 	mutex_unlock(&ts->io_lock);
-	if (ret)
-		return ret;
 
 	if (!ts->ipts_enabled)
 		enable_irq(ts->interrupt_irq);
-	schedule_delayed_work(&ts->recovery_work,
-			      msecs_to_jiffies(G6TS_RECOVERY_DELAY_MS));
+	/* Cold power-on and IPTSD rebind belong to guarded recovery work. */
+	mod_delayed_work(system_wq, &ts->recovery_work, 0);
+out_unlock:
+	mutex_unlock(&ts->pm_lock);
 	return 0;
 }
 

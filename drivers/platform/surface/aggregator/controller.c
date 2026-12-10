@@ -286,12 +286,14 @@ struct ssam_nf_refcount_key {
  * @key:      The key of the event.
  * @refcount: The reference-count of the event.
  * @flags:    The flags used when enabling the event.
+ * @wake_disabled: Event needs restoration after selective wake filtering.
  */
 struct ssam_nf_refcount_entry {
 	struct rb_node node;
 	struct ssam_nf_refcount_key key;
 	int refcount;
 	u8 flags;
+	bool wake_disabled;
 };
 
 /**
@@ -2593,6 +2595,85 @@ err:
 	mutex_unlock(&nf->lock);
 
 	return status;
+}
+
+static bool ssam_event_is_wakeup_source(u8 tc)
+{
+	return tc == SSAM_SSH_TC_HID || tc == SSAM_SSH_TC_KBD ||
+	       tc == SSAM_SSH_TC_KIP || tc == SSAM_SSH_TC_POS;
+}
+
+static void ssam_notifier_restore_non_wakeup_locked(struct ssam_controller *ctrl)
+{
+	struct ssam_nf *nf = &ctrl->cplt.event.notif;
+	struct ssam_nf_refcount_entry *e;
+	struct rb_node *n;
+	int status;
+
+	lockdep_assert_held(&nf->lock);
+	for (n = rb_first(&nf->refcount); n; n = rb_next(n)) {
+		e = rb_entry(n, struct ssam_nf_refcount_entry, node);
+		if (!e->wake_disabled)
+			continue;
+
+		status = ssam_ssh_event_enable(ctrl, e->key.reg, e->key.id, e->flags);
+		if (status)
+			ssam_err(ctrl, "pm: failed to restore event %#04x: %d\n",
+				 e->key.id.target_category, status);
+		else
+			e->wake_disabled = false;
+	}
+}
+
+/**
+ * ssam_notifier_disable_non_wakeup() - Filter registered events for input wake.
+ * @ctrl: The controller whose non-input events should be disabled.
+ *
+ * Registrations and reference counts are preserved. As with hibernation event
+ * filtering, callers must prevent new registrations until restoration.
+ *
+ * Return: Zero on success, or the disable error after attempting rollback.
+ * Failed restorations remain marked for a later restoration attempt.
+ */
+int ssam_notifier_disable_non_wakeup(struct ssam_controller *ctrl)
+{
+	struct ssam_nf *nf = &ctrl->cplt.event.notif;
+	struct ssam_nf_refcount_entry *e;
+	struct rb_node *n;
+	int status = 0;
+
+	mutex_lock(&nf->lock);
+	for (n = rb_first(&nf->refcount); n; n = rb_next(n)) {
+		e = rb_entry(n, struct ssam_nf_refcount_entry, node);
+		if (ssam_event_is_wakeup_source(e->key.id.target_category))
+			continue;
+
+		/* A failed response does not guarantee the EC ignored the command. */
+		e->wake_disabled = true;
+		status = ssam_ssh_event_disable(ctrl, e->key.reg, e->key.id, e->flags);
+		if (status) {
+			ssam_notifier_restore_non_wakeup_locked(ctrl);
+			break;
+		}
+	}
+	mutex_unlock(&nf->lock);
+
+	return status;
+}
+
+/**
+ * ssam_notifier_restore_non_wakeup() - Restore selectively filtered events.
+ * @ctrl: The controller whose events should be restored.
+ *
+ * Restore only marked registrations, including failed rollback attempts.
+ */
+void ssam_notifier_restore_non_wakeup(struct ssam_controller *ctrl)
+{
+	struct ssam_nf *nf = &ctrl->cplt.event.notif;
+
+	mutex_lock(&nf->lock);
+	ssam_notifier_restore_non_wakeup_locked(ctrl);
+	mutex_unlock(&nf->lock);
 }
 
 /**
