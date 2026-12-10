@@ -262,6 +262,9 @@ void ssam_controller_destroy(struct ssam_controller *ctrl);
 int ssam_notifier_disable_registered(struct ssam_controller *ctrl);
 void ssam_notifier_restore_registered(struct ssam_controller *ctrl);
 
+int ssam_notifier_disable_non_wakeup(struct ssam_controller *ctrl);
+void ssam_notifier_restore_non_wakeup(struct ssam_controller *ctrl);
+
 int ssam_irq_setup(struct ssam_controller *ctrl);
 void ssam_irq_free(struct ssam_controller *ctrl);
 int ssam_irq_arm_for_wakeup(struct ssam_controller *ctrl);

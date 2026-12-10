@@ -1,3 +1,16 @@
+linux-qcom-x1e (7.3.3-jg-1sp11v11) stonking; urgency=medium
+
+  * Adapt geocausa Ultimate v2 reference work: Denali-selective SSAM
+    input wake with notifier restoration and wakeup-source cleanup.
+  * Touchscreen: write-only SET_POWER OFF and asynchronous cold recovery,
+    preserving IPTSD generation teardown and balanced IRQ ownership.
+  * ath12k: serialize scan priority once a non-world country is learned.
+  * Experimental qualification candidate for OE issue #86. Cached-country
+    restoration and removal of lid wake are deferred pending corrections
+    and wake-path evidence; no standby-power improvement is claimed.
+
+ -- Leon Silcott <leon@boasi.io>  Thu, 10 Dec 2026 12:00:00 +0000
+
 linux-qcom-x1e (7.3.3-jg-1sp11v10) stonking; urgency=medium
 
   * Release the integrated SP11 camera bring-up from the default 7.3.y
