@@ -415,6 +415,15 @@ static int ssam_serial_hub_pm_prepare(struct device *dev)
 	struct ssam_controller *c = dev_get_drvdata(dev);
 	int status;
 
+	/* Filter before display-off so non-input events cannot latch wake high. */
+	if (of_machine_is_compatible("microsoft,denali") && device_may_wakeup(dev)) {
+		status = ssam_notifier_disable_non_wakeup(c);
+		if (status) {
+			ssam_err(c, "pm: failed to filter wake events: %d\n", status);
+			return status;
+		}
+	}
+
 	/*
 	 * Try to signal display-off, This will quiesce events.
 	 *
@@ -424,8 +433,12 @@ static int ssam_serial_hub_pm_prepare(struct device *dev)
 	 */
 
 	status = ssam_ctrl_notif_display_off(c);
-	if (status)
+	if (status) {
 		ssam_err(c, "pm: display-off notification failed: %d\n", status);
+		/* A failing prepare callback does not receive complete. */
+		if (of_machine_is_compatible("microsoft,denali"))
+			ssam_notifier_restore_non_wakeup(c);
+	}
 
 	return status;
 }
@@ -446,6 +459,10 @@ static void ssam_serial_hub_pm_complete(struct device *dev)
 	status = ssam_ctrl_notif_display_on(c);
 	if (status)
 		ssam_err(c, "pm: display-on notification failed: %d\n", status);
+
+	/* Also runs on suspend abort; do not recheck the wakeup policy here. */
+	if (of_machine_is_compatible("microsoft,denali"))
+		ssam_notifier_restore_non_wakeup(c);
 }
 
 static int ssam_serial_hub_pm_suspend(struct device *dev)
@@ -735,7 +752,16 @@ static int ssam_serial_hub_probe(struct serdev_device *serdev)
 	 *       resumed. In short, this causes some spurious unwanted wake-ups.
 	 *       For now let's thus default power/wakeup to false.
 	 */
-	device_set_wakeup_capable(dev, true);
+	if (of_machine_is_compatible("microsoft,denali")) {
+		/* Selective event filtering makes input wake the Denali default. */
+		status = device_init_wakeup(dev, true);
+		if (status) {
+			dev_err_probe(dev, status, "failed to initialize wakeup\n");
+			goto err_wakeup;
+		}
+	} else {
+		device_set_wakeup_capable(dev, true);
+	}
 
 	/*
 	 * When using DT, we have to register the platform hub driver manually,
@@ -746,9 +772,11 @@ static int ssam_serial_hub_probe(struct serdev_device *serdev)
 		struct platform_device *ph_pdev =
 			platform_device_register_simple("surface_aggregator_platform_hub",
 							0, NULL, 0);
-		if (IS_ERR(ph_pdev))
-			return dev_err_probe(dev, PTR_ERR(ph_pdev),
-					     "Failed to register the platform hub driver\n");
+		if (IS_ERR(ph_pdev)) {
+			status = dev_err_probe(dev, PTR_ERR(ph_pdev),
+					       "Failed to register the platform hub driver\n");
+			goto err_wakeup;
+		}
 	}
 
 	if (ssh)
@@ -756,6 +784,9 @@ static int ssam_serial_hub_probe(struct serdev_device *serdev)
 
 	return 0;
 
+err_wakeup:
+	device_init_wakeup(dev, false);
+	ssam_clear_controller();
 err_mainref:
 	ssam_irq_free(ctrl);
 err_irq:
@@ -814,7 +845,7 @@ static void ssam_serial_hub_remove(struct serdev_device *serdev)
 	ssam_controller_unlock(ctrl);
 	ssam_controller_put(ctrl);
 
-	device_set_wakeup_capable(&serdev->dev, false);
+	device_init_wakeup(&serdev->dev, false);
 }
 
 static const struct acpi_device_id ssam_serial_hub_acpi_match[] = {
