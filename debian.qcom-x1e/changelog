@@ -1,3 +1,14 @@
+linux-qcom-x1e (7.3.3-jg-1sp11v12) stonking; urgency=medium
+
+  * Package the merged Denali suspend changes from PR #103: selective
+    Surface Aggregator input wake, touchscreen cold recovery, and ath12k
+    scan-priority serialization.
+  * Earlier v11 OLED testing completed one deep and one s2idle cycle
+    and confirmed AC and battery events after resume. The new binaries
+    still need boot, wake and standby-power qualification.
+
+ -- Leon Silcott <leon@boasi.io>  Wed, 16 Dec 2026 09:31:42 -0000
+
 linux-qcom-x1e (7.3.3-jg-1sp11v11) stonking; urgency=medium
 
   * Adapt geocausa Ultimate v2 reference work: Denali-selective SSAM
