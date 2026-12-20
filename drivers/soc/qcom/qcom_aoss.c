@@ -488,6 +488,10 @@ void qmp_put(struct qmp *qmp)
 }
 EXPORT_SYMBOL_GPL(qmp_put);
 
+static bool prevent_aoss_sleep;
+module_param(prevent_aoss_sleep, bool, 0444);
+MODULE_PARM_DESC(prevent_aoss_sleep, "Keep the AOSS out of sleep from probe on, for boards that fail to resume from it");
+
 struct qmp_debugfs_entry {
 	const char *name;
 	const char *fmt;
@@ -498,7 +502,7 @@ struct qmp_debugfs_entry {
 
 static const struct qmp_debugfs_entry qmp_debugfs_entries[QMP_DEBUGFS_FILES] = {
 	{ "ddr_frequency_mhz", "{class: ddr, res: fixed, val: %u}", false },
-	{ "prevent_aoss_sleep", "{class: aoss_slp, res: sleep: %s}", true, "enable", "disable" },
+	{ "prevent_aoss_sleep", "{class: aoss_slp, res: sleep, val: %s}", true, "disable", "enable" },
 	{ "prevent_cx_collapse", "{class: cx_mol, res: cx, val: %s}", true, "mol", "off" },
 	{ "prevent_ddr_collapse", "{class: ddr_mol, res: ddr, val: %s}", true, "mol", "off" },
 };
@@ -620,6 +624,12 @@ static int qmp_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "failed to register aoss cooling devices\n");
 
 	platform_set_drvdata(pdev, qmp);
+
+	if (prevent_aoss_sleep) {
+		ret = qmp_send(qmp, "{class: aoss_slp, res: sleep, val: disable}");
+		if (ret)
+			dev_warn(&pdev->dev, "failed to keep the AOSS out of sleep: %d\n", ret);
+	}
 
 	qmp_debugfs_create(qmp);
 

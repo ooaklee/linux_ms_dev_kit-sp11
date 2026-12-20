@@ -10,6 +10,7 @@
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
+#include <linux/string.h>
 #include <linux/soc/qcom/ubwc.h>
 #include <linux/clk/clk-conf.h>
 
@@ -217,9 +218,38 @@ static void iris_deinit_cb_devs(struct iris_core *core)
 		platform_device_unregister(to_platform_device(core->np_dev));
 }
 
+/*
+ * Some platforms can run either HFI Gen1 or Gen2 firmware. The generation has
+ * to be known before the session capabilities are set up, long before the
+ * image is loaded, so pick it from DT: switch to the Gen2 descriptor only when
+ * Linux loads the firmware itself (no TZ, e.g. an EL2 boot) and "firmware-name"
+ * names the Gen2 image. Anything else keeps the platform default.
+ */
+static void iris_select_firmware_desc(struct iris_core *core)
+{
+	const struct iris_firmware_desc *gen2 = core->iris_platform_data->firmware_desc_gen2;
+	const char *fw_name;
+
+	if (!gen2 || core->use_tz)
+		return;
+
+	if (of_property_read_string_index(core->dev->of_node, "firmware-name", 0, &fw_name))
+		return;
+
+	if (strcmp(kbasename(fw_name), kbasename(gen2->fwname)))
+		return;
+
+	dev_info(core->dev, "using HFI Gen2 firmware %s\n", fw_name);
+	core->iris_firmware_desc = gen2;
+	core->iris_firmware_data = gen2->firmware_data;
+}
+
 static void iris_unreserve_iova_region(struct device *dev, struct dma_iova_state *iova_state)
 {
 	unsigned int i;
+
+	if (!iova_state)
+		return;
 
 	for (i = 0; dma_iova_size(&iova_state[i]); i++)
 		dma_iova_free(dev, &iova_state[i]);
@@ -377,6 +407,8 @@ static int iris_probe(struct platform_device *pdev)
 		return core->irq;
 
 	core->iris_platform_data = of_device_get_match_data(core->dev);
+	core->iris_firmware_desc = core->iris_platform_data->firmware_desc;
+	core->iris_firmware_data = core->iris_firmware_desc->firmware_data;
 
 	core->ubwc_cfg = qcom_ubwc_config_get_data();
 	if (IS_ERR(core->ubwc_cfg))
@@ -395,18 +427,30 @@ static int iris_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ret = iris_reserve_iova_region(dev, &core->iova_state, IRIS_NP_RESERVE_IOVA_START,
-				       IRIS_NP_RESERVE_IOVA_SIZE);
-	if (ret)
-		return ret;
+	/*
+	 * With "non-pixel"/"pixel" context bank subnodes the parent has no
+	 * IOMMU and the restricted range is described by "iommu-ranges" on
+	 * the non-pixel node, so only reserve it when the parent is mapped.
+	 */
+	if (device_iommu_mapped(dev)) {
+		ret = iris_reserve_iova_region(dev, &core->iova_state,
+					       IRIS_NP_RESERVE_IOVA_START,
+					       IRIS_NP_RESERVE_IOVA_SIZE);
+		if (ret)
+			return ret;
+	}
 
 	ret = iris_fw_init(core);
 	if (ret)
 		return ret;
 
+	iris_select_firmware_desc(core);
+
 	ret = iris_init_cb_devs(core);
 	if (ret)
 		goto err_fw_deinit;
+
+	iris_session_init_caps(core);
 
 	ret = v4l2_device_register(dev, &core->v4l2_dev);
 	if (ret)
@@ -451,7 +495,6 @@ err_cb_deinit:
 	iris_deinit_cb_devs(core);
 err_fw_deinit:
 	iris_fw_deinit(core);
-err_unresv_iova_region:
 	iris_unreserve_iova_region(dev, core->iova_state);
 
 	return ret;

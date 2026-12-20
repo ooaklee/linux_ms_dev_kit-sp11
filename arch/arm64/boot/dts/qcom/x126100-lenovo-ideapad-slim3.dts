@@ -47,6 +47,7 @@
 		qcom,tx-device = <&wcd_tx>;
 
 		reset-gpios = <&tlmm 191 GPIO_ACTIVE_LOW>;
+		mux-controls = <&us_euro_mux_ctrl>;
 
 		vdd-buck-supply = <&vreg_l15b_1p8>;
 		vdd-rxtx-supply = <&vreg_l15b_1p8>;
@@ -201,7 +202,8 @@
 	reserved-memory {
 		linux,cma {
 			compatible = "shared-dma-pool";
-			size = <0x0 0x8000000>;
+			size = <0x0 0x10000000>;
+			alloc-ranges = <0x0 0x80000000 0x0 0x60000000>;
 			reusable;
 			linux,cma-default;
 		};
@@ -240,16 +242,15 @@
 		regulator-always-on;
 	};
 
-//	vreg_audio_en: regulator-audio-en {
-//		compatible = "regulator-fixed";
-//		regulator-name = "VREG_AUDIO_EN";
-//		gpio = <&tlmm 68 GPIO_ACTIVE_HIGH>;
-//		enable-active-high;
-//		pinctrl-0 = <&audio_en_default>;
-//		pinctrl-names = "default";
-//		regulator-always-on;
-//		regulator-boot-on;
-//	};
+	/* two muxes together support CTIA and OMTP switching */
+	us_euro_mux_ctrl: mux-controller {
+		compatible = "gpio-mux";
+		pinctrl-0 = <&us_euro_hs_sel>;
+		pinctrl-names = "default";
+		mux-supply = <&vreg_l16b_2p5>;
+		#mux-control-cells = <0>;
+		mux-gpios = <&tlmm 68 GPIO_ACTIVE_HIGH>;
+	};
 
 	vreg_nvme: regulator-nvme {
 		compatible = "regulator-fixed";
@@ -265,26 +266,6 @@
 		pinctrl-names = "default";
 
 		regulator-boot-on;
-		regulator-always-on;
-	};
-
-	vreg_pcie3_nvme: regulator-pcie3-nvme {
-		compatible = "regulator-fixed";
-
-		regulator-name = "VREG_PCIE3_NVME_3P3";
-		regulator-min-microvolt = <3300000>;
-		regulator-max-microvolt = <3300000>;
-
-		gpio = <&pmc8380_3_gpios 5 GPIO_ACTIVE_HIGH>;
-		enable-active-high;
-
-		pinctrl-0 = <&pcie3_nvme_reg_en>;
-		pinctrl-names = "default";
-
-		startup-delay-us = <2000000>;
-
-		regulator-boot-on;
-		regulator-always-on;
 	};
 
 	vreg_wcn_0p95: regulator-wcn-0p95 {
@@ -358,10 +339,14 @@
 				"IN1_HPHL", "HPHL_OUT",
 				"IN2_HPHR", "HPHR_OUT",
 				"AMIC2", "MIC BIAS2",
-				"VA DMIC0", "MIC BIAS1",
-				"VA DMIC1", "MIC BIAS1",
-				"VA DMIC0", "VA MIC BIAS1",
-				"VA DMIC1", "VA MIC BIAS1",
+				/*
+				 * Internal 2x DMIC array: Lenovo's Windows INF sets
+				 * ExternalMicBiasNeeded=1 for 83N3, i.e. the DMICs are
+				 * not biased by the WCD9385. Power them from the board
+				 * supply (vdd-micb = vreg_l1b_1p8) like the Yoga Slim 7x.
+				 */
+				"VA DMIC0", "vdd-micb",
+				"VA DMIC1", "vdd-micb",
 				"TX SWR_INPUT1", "ADC2_OUTPUT";
 
 		displayport-0-dai-link {
@@ -596,6 +581,13 @@
 			regulator-max-microvolt = <1800000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 			regulator-always-on;
+		};
+
+		vreg_l16b_2p5: ldo16 {
+			regulator-name = "vreg_l16b_2p5";
+			regulator-min-microvolt = <2504000>;
+			regulator-max-microvolt = <2504000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
 		vreg_l17b_2p5: ldo17 {
@@ -843,11 +835,6 @@
 
 		vdd3v3-supply = <&vreg_l13b_3p0>;
 		vdd1v8-supply = <&vreg_l4b_1p8>;
-
-		reset-gpios = <&tlmm 7 GPIO_ACTIVE_LOW>;
-
-		pinctrl-0 = <&eusb5_reset_n>;
-		pinctrl-names = "default";
 	};
 
 	eusb3_repeater: redriver@47 {
@@ -861,20 +848,6 @@
 		reset-gpios = <&tlmm 6 GPIO_ACTIVE_LOW>;
 
 		pinctrl-0 = <&eusb3_reset_n>;
-		pinctrl-names = "default";
-	};
-
-	eusb9_repeater: redriver@4b {
-		compatible = "nxp,ptn3222";
-		reg = <0x4b>;
-		#phy-cells = <0>;
-
-		vdd3v3-supply = <&vreg_l13b_3p0>;
-		vdd1v8-supply = <&vreg_l4b_1p8>;
-
-		reset-gpios = <&tlmm 9 GPIO_ACTIVE_LOW>;
-
-		pinctrl-0 = <&eusb9_reset_n>;
 		pinctrl-names = "default";
 	};
 
@@ -909,6 +882,26 @@
 	status = "okay";
 
 	/* 2nd PS883x */
+};
+
+&i2c8 {
+	clock-frequency = <400000>;
+
+	status = "okay";
+
+	touchscreen@10 {
+		compatible = "hid-over-i2c";
+		reg = <0x10>;
+
+		hid-descr-addr = <0x1>;
+		interrupts-extended = <&tlmm 51 IRQ_TYPE_LEVEL_LOW>;
+
+		vdd-supply = <&vreg_misc_3p3>;
+		vddl-supply = <&vreg_l15b_1p8>;
+
+		pinctrl-0 = <&ts0_default>;
+		pinctrl-names = "default";
+	};
 };
 
 &i2c9 {
@@ -1005,8 +998,16 @@
 };
 
 &lpass_tlmm {
-	spkr_01_sd_n_active: spkr-01-sd-n-active-state {
+	left_spkr_sd_n_active: left-spkr-sd-n-active-state {
 		pins = "gpio12";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-disable;
+		output-low;
+	};
+
+	right_spkr_sd_n_active: right-spkr-sd-n-active-state {
+		pins = "gpio13";
 		function = "gpio";
 		drive-strength = <16>;
 		bias-disable;
@@ -1093,19 +1094,17 @@
 };
 
 &pcie3 {
-	vddpe-3v3-supply = <&vreg_pcie3_nvme>;
-
 	pinctrl-0 = <&pcie3_default>;
 	pinctrl-names = "default";
 
-	max-link-speed = <1>;
+	vddpe-3v3-supply = <&vreg_nvme>;
+
 	status = "okay";
 };
 
 &pcie3_phy {
 	vdda-phy-supply = <&vreg_l3c_0p8>;
 	vdda-pll-supply = <&vreg_l3e_1p2>;
-	vdda-qref-supply = <&vreg_l3j_0p8>;
 
 	status = "okay";
 };
@@ -1217,16 +1216,6 @@
 		input-disable;
 		output-enable;
 	};
-	pcie3_nvme_reg_en: pcie3-nvme-reg-en-state {
-		pins = "gpio5";
-		function = "normal";
-		power-source = <0>;
-		input-disable;
-		output-enable;
-		drive-push-pull;
-		bias-disable;
-		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
-	};
 };
 
 &qupv3_0 {
@@ -1276,10 +1265,19 @@
 	vdd3-supply = <&vreg_l2b_3p0>;
 };
 
+&smb2360_2 {
+	status = "okay";
+};
+
+&smb2360_2_eusb2_repeater {
+	vdd18-supply = <&vreg_l3d_1p8>;
+	vdd3-supply = <&vreg_l14b_3p0>;
+};
+
 &swr0 {
 	status = "okay";
 
-	pinctrl-0 = <&wsa_swr_active>, <&spkr_01_sd_n_active>;
+	pinctrl-0 = <&wsa_swr_active>, <&left_spkr_sd_n_active>, <&right_spkr_sd_n_active>;
 	pinctrl-names = "default";
 
 	/* WSA8845, Left Speaker */
@@ -1298,7 +1296,7 @@
 	right_spkr: speaker@0,1 {
 		compatible = "sdw20217020400";
 		reg = <0 1>;
-		reset-gpios = <&lpass_tlmm 12 GPIO_ACTIVE_LOW>;
+		reset-gpios = <&lpass_tlmm 13 GPIO_ACTIVE_LOW>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "SpkrRight";
 		vdd-1p8-supply = <&vreg_l15b_1p8>;
@@ -1342,24 +1340,8 @@
 		output-low;
 	};
 
-	eusb5_reset_n: eusb5-reset-n-state {
-		pins = "gpio7";
-		function = "gpio";
-		drive-strength = <2>;
-		bias-disable;
-		output-low;
-	};
-
 	eusb6_reset_n: eusb6-reset-n-state {
 		pins = "gpio184";
-		function = "gpio";
-		drive-strength = <2>;
-		bias-disable;
-		output-low;
-	};
-
-	eusb9_reset_n: eusb9-reset-n-state {
-		pins = "gpio9";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
@@ -1504,6 +1486,28 @@
 		input-enable;
 	};
 
+	ts0_default: ts0-default-state {
+		int-n-pins {
+			pins = "gpio51";
+			function = "gpio";
+			bias-disable;
+		};
+
+		reset-n-pins {
+			pins = "gpio48";
+			function = "gpio";
+			output-high;
+			drive-strength = <16>;
+		};
+	};
+
+	us_euro_hs_sel: us-euro-hs-sel-state {
+		pins = "gpio68";
+		function = "gpio";
+		bias-pull-down;
+		drive-strength = <2>;
+	};
+
 	usb_1_ss0_sbu_default: usb-1-ss0-sbu-state {
 		oe-n-pins {
 			pins = "gpio168";
@@ -1599,7 +1603,7 @@
 	vdd-supply = <&vreg_l3j_0p8>;
 	vdda12-supply = <&vreg_l2j_1p2>;
 
-	phys = <&eusb9_repeater>;
+	phys = <&smb2360_2_eusb2_repeater>;
 
 	status = "okay";
 };

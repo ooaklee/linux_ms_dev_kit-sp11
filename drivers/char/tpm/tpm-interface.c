@@ -95,6 +95,7 @@ static void tpm_go_idle(struct tpm_chip *chip)
 	if (chip->ops->go_idle)
 		chip->ops->go_idle(chip);
 }
+
 DEFINE_FREE(tpm_go_idle, struct tpm_chip *, if (_T) tpm_go_idle(_T))
 
 static ssize_t tpm_try_transmit(struct tpm_chip *chip, void *buf, size_t bufsiz)

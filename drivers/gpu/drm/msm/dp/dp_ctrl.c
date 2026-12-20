@@ -8,6 +8,7 @@
 #include <linux/types.h>
 #include <linux/clk.h>
 #include <linux/clk/clk-conf.h>
+#include <linux/clk-provider.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/iopoll.h>
@@ -151,6 +152,9 @@ struct msm_dp_ctrl_private {
 	bool link_clks_on;
 	bool stream_clks_on;
 	bool clk_defaults_set;
+	/* Running clocks inherited from the bootloader until the first modeset. */
+	bool boot_link_clks_held;
+	bool boot_pixel_clk_held;
 };
 
 static int msm_dp_ctrl_stop_link(struct msm_dp_ctrl_private *ctrl, bool reset);
@@ -1439,11 +1443,17 @@ static int msm_dp_ctrl_set_vx_px(struct msm_dp_ctrl_private *ctrl,
 			     u8 v_level, u8 p_level)
 {
 	union phy_configure_opts *phy_opts = &ctrl->phy_opts;
+	unsigned int lane;
 	int ret;
 
-	/* TODO: Update for all lanes instead of just first one */
-	phy_opts->dp.voltage[0] = v_level;
-	phy_opts->dp.pre[0] = p_level;
+	phy_opts->dp.lanes = ctrl->link->link_params.num_lanes;
+	phy_opts->dp.link_rate = ctrl->link->link_params.rate / 100;
+	if (phy_opts->dp.lanes > ARRAY_SIZE(phy_opts->dp.voltage))
+		return -EINVAL;
+	for (lane = 0; lane < phy_opts->dp.lanes; lane++) {
+		phy_opts->dp.voltage[lane] = v_level;
+		phy_opts->dp.pre[lane] = p_level;
+	}
 	phy_opts->dp.set_voltages = 1;
 	ret = msm_dp_ctrl_configure_phy(ctrl);
 
@@ -1991,6 +2001,56 @@ static void msm_dp_ctrl_link_clk_disable(struct msm_dp_ctrl *msm_dp_ctrl)
 		   str_on_off(ctrl->core_clks_on));
 }
 
+static void msm_dp_ctrl_boot_link_clks_put(struct msm_dp_ctrl_private *ctrl)
+{
+	if (!ctrl->boot_link_clks_held)
+		return;
+
+	clk_bulk_disable_unprepare(ctrl->num_link_clks, ctrl->link_clks);
+	ctrl->boot_link_clks_held = false;
+}
+
+static void msm_dp_ctrl_boot_pixel_clk_put(struct msm_dp_ctrl_private *ctrl)
+{
+	if (!ctrl->boot_pixel_clk_held)
+		return;
+
+	clk_disable_unprepare(ctrl->pixel_clk);
+	ctrl->boot_pixel_clk_held = false;
+}
+
+static void msm_dp_ctrl_boot_clks_put(void *data)
+{
+	struct msm_dp_ctrl_private *ctrl = data;
+
+	msm_dp_ctrl_boot_link_clks_put(ctrl);
+	msm_dp_ctrl_boot_pixel_clk_put(ctrl);
+}
+
+/*
+ * The bootloader may leave the link and pixel clocks of the display it
+ * initialized (typically the eDP panel) running. Nothing references them
+ * until the first modeset, so the clock framework's unused clock sweep
+ * (e.g. clk sync_state of the display clock controller) gates them well
+ * before we take over, and the first clk_set_rate() afterwards can fail
+ * because the RCG sees no source toggling. Hold the clocks which are found
+ * running at probe time until the first modeset has enabled them itself.
+ * The references are dropped by the _put() helpers above, when the link and
+ * pixel clocks have been enabled for the first modeset, on link teardown or
+ * when the controller goes away.
+ */
+static void msm_dp_ctrl_boot_clks_get(struct msm_dp_ctrl_private *ctrl)
+{
+	/* ctrl_link is the first link clock, ctrl_link_iface the second */
+	if (__clk_is_enabled(ctrl->link_clks[0].clk) &&
+	    !clk_bulk_prepare_enable(ctrl->num_link_clks, ctrl->link_clks))
+		ctrl->boot_link_clks_held = true;
+
+	if (__clk_is_enabled(ctrl->pixel_clk) &&
+	    !clk_prepare_enable(ctrl->pixel_clk))
+		ctrl->boot_pixel_clk_held = true;
+}
+
 static int msm_dp_ctrl_enable_mainlink_clocks(struct msm_dp_ctrl_private *ctrl,
 					     bool restore_xfers)
 {
@@ -2035,6 +2095,7 @@ static int msm_dp_ctrl_enable_mainlink_clocks(struct msm_dp_ctrl_private *ctrl,
 		DRM_ERROR("Unable to start link clocks. ret=%d\n", ret);
 		goto err_power;
 	}
+	msm_dp_ctrl_boot_link_clks_put(ctrl);
 
 	drm_dbg_dp(ctrl->drm_dev, "link rate=%d\n", ctrl->link->link_params.rate);
 
@@ -2304,6 +2365,7 @@ static int msm_dp_ctrl_stop_link(struct msm_dp_ctrl_private *ctrl, bool reset)
 		ctrl->stream_clks_on = false;
 	}
 	msm_dp_ctrl_link_clk_disable(&ctrl->msm_dp_ctrl);
+	msm_dp_ctrl_boot_clks_put(ctrl);
 	return msm_dp_ctrl_phy_power_put(ctrl);
 }
 
@@ -2385,10 +2447,12 @@ static int msm_dp_ctrl_link_maintenance(struct msm_dp_ctrl_private *ctrl)
 	ctrl->link->phy_params.p_level = 0;
 	ctrl->link->phy_params.v_level = 0;
 
+	reinit_completion(&ctrl->video_comp);
 	ret = msm_dp_ctrl_setup_main_link(ctrl, &training_step);
 	if (ret)
 		goto end;
 
+	msm_dp_ctrl_configure_source_params(ctrl);
 	msm_dp_ctrl_clear_training_pattern(ctrl, DP_PHY_DPRX);
 	ret = msm_dp_ctrl_phy_status(ctrl);
 	if (ret)
@@ -2994,6 +3058,7 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, bool force_link_train
 		}
 		ctrl->stream_clks_on = true;
 	}
+	msm_dp_ctrl_boot_pixel_clk_put(ctrl);
 
 	if (force_link_train || !msm_dp_ctrl_channel_eq_ok(ctrl)) {
 		ret = msm_dp_ctrl_phy_status(ctrl);
@@ -3003,12 +3068,6 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, bool force_link_train
 		if (ret)
 			goto end;
 	}
-
-	/* stop txing train pattern to end link training */
-	msm_dp_ctrl_clear_training_pattern(ctrl, DP_PHY_DPRX);
-	ret = msm_dp_ctrl_phy_status(ctrl);
-	if (ret)
-		goto end;
 
 	/*
 	 * Set up transfer unit values and set controller state to send
@@ -3026,6 +3085,12 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, bool force_link_train
 	msm_dp_panel_clear_dsc_dto(ctrl->panel);
 
 	msm_dp_ctrl_setup_tr_unit(ctrl);
+
+	/* stop txing train pattern to end link training */
+	msm_dp_ctrl_clear_training_pattern(ctrl, DP_PHY_DPRX);
+	ret = msm_dp_ctrl_phy_status(ctrl);
+	if (ret)
+		goto end;
 
 	msm_dp_write_link(ctrl, REG_DP_STATE_CTRL, DP_STATE_CTRL_SEND_VIDEO);
 
@@ -3251,6 +3316,11 @@ struct msm_dp_ctrl *msm_dp_ctrl_get(struct device *dev, struct msm_dp_link *link
 		dev_err(dev, "failed to init clocks\n");
 		return ERR_PTR(ret);
 	}
+
+	msm_dp_ctrl_boot_clks_get(ctrl);
+	ret = devm_add_action_or_reset(dev, msm_dp_ctrl_boot_clks_put, ctrl);
+	if (ret)
+		return ERR_PTR(ret);
 
 	return &ctrl->msm_dp_ctrl;
 }

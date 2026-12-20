@@ -2813,6 +2813,7 @@ struct qmp_combo {
 	unsigned int dp_aux_cfg;
 	struct phy_configure_opts_dp dp_opts;
 	unsigned int dp_init_count;
+	bool typec_detached;
 	bool dp_powered_on;
 
 	struct phy *usb4_phy;
@@ -5336,8 +5337,8 @@ static int __maybe_unused qmp_combo_runtime_suspend(struct device *dev)
 
 	dev_vdbg(dev, "Suspending QMP phy, mode:%d\n", qmp->phy_mode);
 
-	if (!qmp->init_count) {
-		dev_vdbg(dev, "PHY not initialized, bailing out\n");
+	if (!qmp->init_count || qmp->runtime_suspended) {
+		dev_vdbg(dev, "PHY not initialized or already suspended, bailing out\n");
 		return 0;
 	}
 
@@ -5348,7 +5349,9 @@ static int __maybe_unused qmp_combo_runtime_suspend(struct device *dev)
 	if (WARN_ON(!qmp->com_initialized))
 		return -EIO;
 
-	qmp_combo_enable_autonomous_mode(qmp);
+	/* An unattached port wakes through CC, not receiver detection. */
+	if (!qmp->typec_detached)
+		qmp_combo_enable_autonomous_mode(qmp);
 
 	clk_disable_unprepare(qmp->pipe_clk);
 	clk_bulk_disable_unprepare(qmp->num_clks, qmp->clks);
@@ -5728,6 +5731,8 @@ static int qmp_combo_typec_switch_set_locked(struct typec_switch_dev *sw,
 
 	dev_dbg(qmp->dev, "Type-C orientation %d -> %d, DP powered: %d\n",
 		qmp->orientation, orientation, qmp->dp_powered_on);
+
+	qmp->typec_detached = orientation == TYPEC_ORIENTATION_NONE;
 
 	if (orientation == qmp->orientation || orientation == TYPEC_ORIENTATION_NONE)
 		return 0;

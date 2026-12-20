@@ -38,7 +38,7 @@ int pciehp_poll_time;
  * not really modular, but the easiest way to keep compat with existing
  * bootargs behaviour is to continue using module_param here.
  */
-module_param(pciehp_poll_mode, bool, 0644);
+module_param(pciehp_poll_mode, bool, 0444);
 module_param(pciehp_poll_time, int, 0644);
 MODULE_PARM_DESC(pciehp_poll_mode, "Using polling mechanism for hot-plug events or not");
 MODULE_PARM_DESC(pciehp_poll_time, "Polling mechanism frequency, in seconds");
@@ -258,7 +258,7 @@ static bool pme_is_native(struct pcie_device *dev)
 	const struct pci_host_bridge *host;
 
 	host = pci_find_host_bridge(dev->port->bus);
-	return pcie_ports_native || host->native_pme;
+	return host->native_pme;
 }
 
 static void pciehp_disable_interrupt(struct pcie_device *dev)
@@ -304,6 +304,20 @@ static int pciehp_resume_noirq(struct pcie_device *dev)
 		 * and synthesize a Presence Detect Changed event.
 		 */
 		if (pciehp_device_replaced(ctrl)) {
+			/*
+			 * A driver may expect link changes because its device
+			 * is booting again, as after a restore from hibernation,
+			 * and may not answer or still report a boot-stage
+			 * identity. Leave the device alone and have the IRQ
+			 * thread check again once that is over.
+			 */
+			if (test_bit(PCI_LINK_CHANGING,
+				     &ctrl->pcie->port->priv_flags)) {
+				ctrl_dbg(ctrl, "device not ready, check deferred\n");
+				pciehp_request(ctrl, PCI_EXP_SLTSTA_DLLSC);
+				return 0;
+			}
+
 			ctrl_dbg(ctrl, "device replaced during system sleep\n");
 			pci_walk_bus(ctrl->pcie->port->subordinate,
 				     pci_dev_set_disconnected, NULL);

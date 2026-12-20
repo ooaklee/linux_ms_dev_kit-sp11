@@ -1050,6 +1050,7 @@ int q6apm_alloc_fragments(struct q6apm_graph *graph, unsigned int dir, phys_addr
 	mutex_lock(&graph->lock);
 
 	data->dsp_buf = 0;
+	atomic_set(&data->hw_ptr, 0);
 
 	if (data->buf) {
 		mutex_unlock(&graph->lock);
@@ -1086,11 +1087,10 @@ int q6apm_alloc_fragments(struct q6apm_graph *graph, unsigned int dir, phys_addr
 }
 EXPORT_SYMBOL_GPL(q6apm_alloc_fragments);
 
-static int __q6apm_unmap_memory_fixed_region(struct device *dev, unsigned int graph_id,
+static int __q6apm_unmap_memory_fixed_region(struct q6apm *apm, unsigned int graph_id,
 					     bool is_pos_buf)
 {
 	struct apm_cmd_shared_mem_unmap_regions *cmd;
-	struct q6apm *apm = dev_get_drvdata(dev->parent);
 	struct audioreach_graph_info *info;
 	uint32_t mem_map_handle;
 	u32 map_type = is_pos_buf ? APM_MMAP_TOKEN_MAP_TYPE_POS_BUF : 0;
@@ -1128,13 +1128,15 @@ static int __q6apm_unmap_memory_fixed_region(struct device *dev, unsigned int gr
 
 int q6apm_unmap_memory_fixed_region(struct device *dev, unsigned int graph_id)
 {
-	return __q6apm_unmap_memory_fixed_region(dev, graph_id, false);
+	return __q6apm_unmap_memory_fixed_region(dev_get_drvdata(dev->parent),
+						 graph_id, false);
 }
 EXPORT_SYMBOL_GPL(q6apm_unmap_memory_fixed_region);
 
 int q6apm_unmap_pos_buffer(struct device *dev, unsigned int graph_id)
 {
-	return __q6apm_unmap_memory_fixed_region(dev, graph_id, true);
+	return __q6apm_unmap_memory_fixed_region(dev_get_drvdata(dev->parent),
+						 graph_id, true);
 }
 EXPORT_SYMBOL_GPL(q6apm_unmap_pos_buffer);
 
@@ -2341,9 +2343,8 @@ void q6apm_graph_quarantine_dma(struct q6apm_graph *graph)
 }
 EXPORT_SYMBOL_GPL(q6apm_graph_quarantine_dma);
 
-bool q6apm_graph_dma_quarantined(struct device *dev, unsigned int graph_id)
+static bool q6apm_dma_quarantined(struct q6apm *apm, unsigned int graph_id)
 {
-	struct q6apm *apm = dev_get_drvdata(dev->parent);
 	struct audioreach_graph *graph;
 	bool quarantined = false;
 
@@ -2367,6 +2368,11 @@ bool q6apm_graph_dma_quarantined(struct device *dev, unsigned int graph_id)
 	kref_put(&graph->refcount, q6apm_put_audioreach_graph);
 
 	return quarantined;
+}
+
+bool q6apm_graph_dma_quarantined(struct device *dev, unsigned int graph_id)
+{
+	return q6apm_dma_quarantined(dev_get_drvdata(dev->parent), graph_id);
 }
 EXPORT_SYMBOL_GPL(q6apm_graph_dma_quarantined);
 
@@ -2444,6 +2450,23 @@ static int q6apm_audio_probe(struct snd_soc_component *component)
 
 static void q6apm_audio_remove(struct snd_soc_component *component)
 {
+	struct q6apm *apm = dev_get_drvdata(component->dev);
+	struct audioreach_graph_info *info;
+	int id;
+
+	/*
+	 * The card core removes components before freeing the PCMs, so
+	 * q6apm-dai's pcm_free() runs after the topology (and graph_info)
+	 * is gone and can no longer unmap. Release the DSP mappings here,
+	 * otherwise the next pcm_new() fails to map the same buffer again.
+	 */
+	idr_for_each_entry(&apm->graph_info_idr, info, id) {
+		if (q6apm_dma_quarantined(apm, id))
+			continue;
+		__q6apm_unmap_memory_fixed_region(apm, id, false);
+		__q6apm_unmap_memory_fixed_region(apm, id, true);
+	}
+
 	/* remove topology */
 	snd_soc_tplg_component_remove(component);
 }
@@ -2467,8 +2490,6 @@ static int apm_probe(gpr_device_t *gdev)
 	if (!apm)
 		return -ENOMEM;
 
-	dev_set_drvdata(dev, apm);
-
 	mutex_init(&apm->lock);
 	mutex_init(&apm->client_lock);
 	spin_lock_init(&apm->result_lock);
@@ -2486,6 +2507,7 @@ static int apm_probe(gpr_device_t *gdev)
 
 	idr_init(&apm->modules_idr);
 
+	dev_set_drvdata(dev, apm);
 	mutex_lock(&g_apm_lock);
 	g_apm = apm;
 	mutex_unlock(&g_apm_lock);
@@ -2658,6 +2680,9 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 	const struct gpr_hdr *hdr = &data->hdr;
 	bool expected;
 	int graph_id, is_graph_pos, is_oob, is_pos_buf;
+
+	if (!apm)
+		return 0;
 
 	result = data->payload;
 

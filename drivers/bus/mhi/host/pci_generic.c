@@ -1089,6 +1089,7 @@ MODULE_DEVICE_TABLE(pci, mhi_pci_id_table);
 enum mhi_pci_device_status {
 	MHI_PCI_DEV_STARTED,
 	MHI_PCI_DEV_SUSPENDED,
+	MHI_PCI_DEV_LINK_IGNORED,
 };
 
 struct mhi_pci_device {
@@ -1097,6 +1098,7 @@ struct mhi_pci_device {
 	struct work_struct recovery_work;
 	struct timer_list health_check_timer;
 	unsigned long status;
+	bool no_m3;
 	bool reset_on_remove;
 };
 
@@ -1255,6 +1257,58 @@ static void mhi_pci_runtime_put(struct mhi_controller *mhi_cntrl)
 	pm_runtime_put(mhi_cntrl->cntrl_dev);
 }
 
+/*
+ * A hibernation image is restored after a power cycle, and the PCIe host is
+ * initialized again, so the device boots from scratch. While it does, the link
+ * goes down and up and the device may report a boot-stage identity, which a
+ * hotplug-capable port takes for a removed or replaced device: it unbinds us
+ * and enumerates a device that no driver claims. Recovering the device is our
+ * job here, so have the hotplug driver ignore those link changes from freeze
+ * until the device is back in mission mode, or recovery gave up. The hotplug
+ * driver checks the link and the identity again when the window closes.
+ */
+static void mhi_pci_ignore_link_change(struct mhi_pci_device *mhi_pdev)
+{
+	struct pci_dev *pdev = to_pci_dev(mhi_pdev->mhi_cntrl.cntrl_dev);
+	struct pci_dev *bridge = pci_upstream_bridge(pdev);
+
+	if (bridge && !test_and_set_bit(MHI_PCI_DEV_LINK_IGNORED, &mhi_pdev->status))
+		pci_hp_ignore_link_change(bridge);
+}
+
+static void mhi_pci_unignore_link_change(struct mhi_pci_device *mhi_pdev)
+{
+	struct pci_dev *pdev = to_pci_dev(mhi_pdev->mhi_cntrl.cntrl_dev);
+	struct pci_dev *bridge = pci_upstream_bridge(pdev);
+
+	if (bridge && test_and_clear_bit(MHI_PCI_DEV_LINK_IGNORED, &mhi_pdev->status))
+		pci_hp_unignore_link_change(bridge);
+}
+
+/*
+ * After a restore from hibernation the device may still be booting when the
+ * recovery work runs, with its link down and its config space inaccessible
+ * for a few seconds. Give it time instead of resetting it, which would only
+ * restart its boot.
+ */
+#define MHI_PCI_RESTORE_ALIVE_TIMEOUT_MS	15000
+
+static bool mhi_pci_wait_alive(struct mhi_pci_device *mhi_pdev)
+{
+	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
+	unsigned long timeout = jiffies +
+		msecs_to_jiffies(MHI_PCI_RESTORE_ALIVE_TIMEOUT_MS);
+
+	while (!mhi_pci_is_alive(mhi_cntrl)) {
+		if (!test_bit(MHI_PCI_DEV_LINK_IGNORED, &mhi_pdev->status) ||
+		    time_after(jiffies, timeout))
+			return false;
+		msleep(100);
+	}
+
+	return true;
+}
+
 static void mhi_pci_recovery_work(struct work_struct *work)
 {
 	struct mhi_pci_device *mhi_pdev = container_of(work, struct mhi_pci_device,
@@ -1275,6 +1329,9 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 		mhi_power_down(mhi_cntrl, false);
 		mhi_unprepare_after_power_down(mhi_cntrl);
 	}
+
+	if (!mhi_pci_wait_alive(mhi_pdev))
+		goto err_try_reset;
 
 	pci_set_power_state(pdev, PCI_D0);
 	pci_load_saved_state(pdev, mhi_pdev->pci_state);
@@ -1298,6 +1355,7 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 	if (!pdev->is_virtfn)
 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
 
+	mhi_pci_unignore_link_change(mhi_pdev);
 	return;
 
 err_unprepare:
@@ -1306,6 +1364,8 @@ err_try_reset:
 	err = pci_try_reset_function(pdev);
 	if (err)
 		dev_err(&pdev->dev, "Recovery failed: %d\n", err);
+
+	mhi_pci_unignore_link_change(mhi_pdev);
 }
 
 static void health_check(struct timer_list *t)
@@ -1409,6 +1469,8 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	mhi_cntrl->mru = info->mru_default;
 	mhi_cntrl->name = info->name;
 
+	mhi_pdev->no_m3 = info->no_m3;
+
 	if (!pdev->is_virtfn)
 		mhi_pdev->reset_on_remove = info->reset_on_remove;
 
@@ -1490,6 +1552,7 @@ static void mhi_pci_remove(struct pci_dev *pdev)
 	if (!pdev->is_virtfn)
 		timer_delete_sync(&mhi_pdev->health_check_timer);
 	cancel_work_sync(&mhi_pdev->recovery_work);
+	mhi_pci_unignore_link_change(mhi_pdev);
 
 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
 		mhi_power_down(mhi_cntrl, true);
@@ -1497,7 +1560,7 @@ static void mhi_pci_remove(struct pci_dev *pdev)
 	}
 
 	/* balancing probe put_noidle */
-	if (pci_pme_capable(pdev, PCI_D3hot))
+	if (pci_pme_capable(pdev, PCI_D3hot) && !mhi_pdev->no_m3)
 		pm_runtime_get_noresume(&pdev->dev);
 
 	if (mhi_pdev->reset_on_remove)
@@ -1673,8 +1736,11 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 	pci_wake_from_d3(pdev, false);
 
 	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
-			mhi_cntrl->ee != MHI_EE_AMSS)
-		return 0; /* Nothing to do at MHI level */
+			mhi_cntrl->ee != MHI_EE_AMSS) {
+		/* Nothing to do at MHI level */
+		mhi_pci_unignore_link_change(mhi_pdev);
+		return 0;
+	}
 
 	/* Exit M3, transition to M0 state */
 	err = mhi_pm_resume(mhi_cntrl);
@@ -1682,6 +1748,9 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 		dev_err(&pdev->dev, "failed to resume device: %d\n", err);
 		goto err_recovery;
 	}
+
+	/* The device kept its state: nothing was lost, so the window can close */
+	mhi_pci_unignore_link_change(mhi_pdev);
 
 	/* Resume health check */
 	if (!pdev->is_virtfn)
@@ -1706,8 +1775,27 @@ err_recovery:
 
 static int  __maybe_unused mhi_pci_suspend(struct device *dev)
 {
+	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
+	int ret;
+
+	/*
+	 * The host controller may power the link down in system sleep (D3cold
+	 * of the Root Port's bus), which resets the device. It then boots again
+	 * while the system resumes and reports a boot-stage identity for a
+	 * while, which pciehp takes for a replaced card. The recovery work (or
+	 * the resume path if the device kept its state) ends the window.
+	 */
+	if (!to_pci_dev(dev)->is_virtfn)
+		mhi_pci_ignore_link_change(mhi_pdev);
+
 	pm_runtime_disable(dev);
-	return mhi_pci_runtime_suspend(dev);
+	ret = mhi_pci_runtime_suspend(dev);
+	if (ret) {
+		/* The resume callbacks do not run for a failed suspend */
+		mhi_pci_unignore_link_change(mhi_pdev);
+	}
+
+	return ret;
 }
 
 static int __maybe_unused mhi_pci_resume(struct device *dev)
@@ -1738,6 +1826,9 @@ static int __maybe_unused mhi_pci_freeze(struct device *dev)
 		mhi_power_down(mhi_cntrl, true);
 		mhi_unprepare_after_power_down(mhi_cntrl);
 	}
+
+	if (!to_pci_dev(dev)->is_virtfn)
+		mhi_pci_ignore_link_change(mhi_pdev);
 
 	return 0;
 }

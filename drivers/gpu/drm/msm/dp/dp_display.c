@@ -508,6 +508,8 @@ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
 	dp->msm_dp_display.psr_supported = dp->panel->psr_cap.version && psr_enabled;
 
 	dp->audio_supported = info->has_audio;
+	if (dp->panel->drm_edid && !dp->link->sink_count)
+		dp->link->sink_count = 1;
 	msm_dp_panel_handle_sink_request(dp->panel);
 
 	/*
@@ -886,6 +888,7 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 	goto out;
 
 failed:
+	dp->plugged = was_plugged;
 	msm_dp_display_link_failed(dp, ret, true);
 	if (newly_owned) {
 		msm_dp_aux_enable_xfers(dp->aux, false);
@@ -934,6 +937,7 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
 	if (active && !cleanup && dp->link->sink_count == 0 &&
 	    !msm_dp_ctrl_has_power_ref(dp->ctrl))
 		cleanup = msm_dp_display_host_phy_exit(dp);
+	dp->link->sink_count = 0;
 
 	/*
 	 * We don't need separate work for disconnect as
@@ -1086,6 +1090,32 @@ static int msm_dp_display_set_mode(struct msm_dp *msm_dp_display,
 	dp->panel->msm_dp_mode.out_fmt_is_yuv_420 = mode->out_fmt_is_yuv_420;
 	msm_dp_panel_init_panel_info(dp->panel);
 	return 0;
+}
+
+/**
+ * msm_dp_display_write_source_oui() - tell an eDP sink who the source is
+ * @dp: main display data structure
+ *
+ * Some eDP panels only honour their vendor specific DPCD backlight controls
+ * once the source has identified itself via DP_SOURCE_OUI, and forget the OUI
+ * whenever the panel is power cycled. Write it before the link is brought up,
+ * like i915 does, but leave it alone if the sink already has the value we
+ * want, so that no sink state is cleared by accident.
+ */
+static void msm_dp_display_write_source_oui(struct msm_dp_display_private *dp)
+{
+	/* Not const: drm_dp_dpcd_write_data() takes a non-const buffer */
+	u8 qcom_oui[] = { 0x8c, 0xfd, 0xf0 };
+	u8 buf[sizeof(qcom_oui)] = {};
+
+	if (drm_dp_dpcd_read(dp->aux, DP_SOURCE_OUI, buf, sizeof(buf)) < 0)
+		drm_dbg_dp(dp->drm_dev, "failed to read the source OUI\n");
+
+	if (!memcmp(buf, qcom_oui, sizeof(qcom_oui)))
+		return;
+
+	if (drm_dp_dpcd_write_data(dp->aux, DP_SOURCE_OUI, qcom_oui, sizeof(qcom_oui)) < 0)
+		drm_dbg_dp(dp->drm_dev, "failed to write the source OUI\n");
 }
 
 static int msm_dp_display_enable(struct msm_dp_display_private *dp, bool force_link_train)
@@ -2041,7 +2071,6 @@ void msm_dp_bridge_atomic_enable(struct drm_bridge *drm_bridge,
 	int rc = 0;
 	struct msm_dp_display_private *msm_dp_display;
 
-	bool force_link_train = false;
 	bool put_temporary = true;
 	unsigned int puts = 0;
 	int cleanup;
@@ -2080,8 +2109,6 @@ void msm_dp_bridge_atomic_enable(struct drm_bridge *drm_bridge,
 		goto failed;
 	}
 
-	if (!dp->power_on)
-		force_link_train = true;
 	rc = msm_dp_audio_stop(dp);
 	if (rc)
 		goto failed;
@@ -2089,13 +2116,18 @@ void msm_dp_bridge_atomic_enable(struct drm_bridge *drm_bridge,
 	if (rc)
 		goto failed;
 
-	rc = msm_dp_ctrl_on_link(msm_dp_display->ctrl, false);
-	if (rc) {
-		DRM_ERROR("Failed link training (rc=%d)\n", rc);
-		goto failed;
+	if (!dp->power_on) {
+		if (dp->is_edp)
+			msm_dp_display_write_source_oui(msm_dp_display);
+
+		rc = msm_dp_ctrl_on_link(msm_dp_display->ctrl, false);
+		if (rc) {
+			DRM_ERROR("Failed link training (rc=%d)\n", rc);
+			goto failed;
+		}
 	}
 
-	rc = msm_dp_display_enable(msm_dp_display, force_link_train);
+	rc = msm_dp_display_enable(msm_dp_display, false);
 	if (rc)
 		goto failed;
 
