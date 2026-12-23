@@ -100,9 +100,20 @@
 #define G6TS_HEAT_STRONG_MAX		162U
 #define G6TS_HEAT_MIN_PIXELS		3U
 #define G6TS_HEAT_PALM_PIXELS		48U
+#define G6TS_HEAT_MERGED_MAX_PIXELS	64U
 #define G6TS_HEAT_PALM_SPAN		12U
+#define G6TS_EDGE_PALM_SPAN		7U
+#define G6TS_EDGE_PALM_PIXELS		28U
+#define G6TS_SPLIT_MIN_DIST_SQ		4U
+#define G6TS_SPLIT_VALLEY_PCT		85U
+#define G6TS_SPLIT_MAX_PEAKS		4U
 #define G6TS_MAX_CONTACTS		10U
 #define G6TS_LOGICAL_MAX		32767U
+#define G6TS_OLED_WIDTH_HIMETRIC	27389U
+#define G6TS_MT_AXIS_MAX_TENTH_MM	1000U
+#define G6TS_MT_AXIS_RES		10U
+#define G6TS_MT_PRESSURE_MAX		255U
+#define G6TS_DUPLICATE_MERGE_DIST_SQ	36U
 #define G6TS_TRACK_MATCH_MAX		4096U
 #define G6TS_CONTACT_HOLD_FRAMES	6U
 #define G6TS_TRACK_CONFIRM_NORMAL	3U
@@ -300,6 +311,9 @@ struct g6ts_contact {
 	u16 y;
 	u16 output_x;
 	u16 output_y;
+	u16 touch_major;
+	u16 touch_minor;
+	u8 pressure;
 	u8 peak_value;
 	u8 min_col;
 	u8 max_col;
@@ -311,6 +325,9 @@ struct g6ts_contact {
 	u8 strong_local_peak_count;
 	u8 shape_class;
 	bool shape_allowed;
+	bool touches_edge;
+	bool snap_x;
+	bool snap_y;
 };
 
 struct g6ts_track {
@@ -319,6 +336,9 @@ struct g6ts_track {
 	u16 raw_y;
 	u16 output_x;
 	u16 output_y;
+	u16 touch_major;
+	u16 touch_minor;
+	u8 pressure;
 	u16 pixels;
 	u32 sensor_x_q24;
 	u32 sensor_y_q24;
@@ -374,6 +394,7 @@ struct g6ts {
 	u16 heat_queue[G6TS_HEAT_SAMPLES];
 	u16 nsr_bins[G6TS_NSR_BINS];
 	struct g6ts_contact contacts[G6TS_MAX_CONTACTS];
+	struct g6ts_contact split_contacts[G6TS_SPLIT_MAX_PEAKS];
 	struct g6ts_track tracks[G6TS_MAX_CONTACTS];
 	struct g6ts_assignment_workspace assignment;
 	struct delayed_work recovery_work;
@@ -441,6 +462,7 @@ struct g6ts {
 	bool ipts_metadata_valid;
 	bool ipts_hid_ready;
 	bool awaiting_ready_heat;
+	bool oled_touch_refinements;
 	bool mode_enabled;
 	bool irq_enabled;
 	bool fatal_transport_error;
@@ -1517,8 +1539,15 @@ static void g6ts_geometry_features(struct g6ts *ts,
 	u64 sum_xx = 0, sum_yy = 0, sum_xy = 0;
 	s64 var_x, var_y, covariance, trace, delta, discriminant;
 	u64 denominator;
+	u32 sigma_major_q12, sigma_minor_q12;
 	u32 major_axis, minor_axis;
+	u32 pitch_tenth_mm, major_tenth_mm, minor_tenth_mm;
 	unsigned int index;
+
+	pitch_tenth_mm = DIV_ROUND_CLOSEST(G6TS_OLED_WIDTH_HIMETRIC,
+					   (G6TS_HEAT_COLS - 1) * 10U);
+	contact->touch_major = pitch_tenth_mm;
+	contact->touch_minor = pitch_tenth_mm;
 
 	for (index = 0; index < G6TS_HEAT_SAMPLES; index++) {
 		u32 row, col;
@@ -1554,15 +1583,29 @@ static void g6ts_geometry_features(struct g6ts *ts,
 	trace = max_t(s64, 0, var_x + var_y);
 	delta = var_x - var_y;
 	discriminant = int_sqrt64(delta * delta + 4 * covariance * covariance);
-	major_axis = int_sqrt64(((trace + discriminant) / 2) <<
-				 G6TS_CLASSIFIER_SHIFT);
-	minor_axis = int_sqrt64(max_t(s64, 0, (trace - discriminant) / 2) <<
-				 G6TS_CLASSIFIER_SHIFT);
+	sigma_major_q12 = int_sqrt64(((trace + discriminant) / 2) <<
+				     G6TS_CLASSIFIER_SHIFT);
+	sigma_minor_q12 = int_sqrt64(max_t(s64, 0, (trace - discriminant) / 2) <<
+				     G6TS_CLASSIFIER_SHIFT);
+	/*
+	 * For a uniform elliptical contact, full diameter is 4*sigma along
+	 * each principal axis.  Convert to 0.1 mm (ABS_MT_TOUCH_* res=10)
+	 * floored at one sensor pitch so light single-cell taps stay nonzero.
+	 */
+	major_tenth_mm = ((u64)sigma_major_q12 * 4U * pitch_tenth_mm) >>
+			 G6TS_CLASSIFIER_SHIFT;
+	minor_tenth_mm = ((u64)sigma_minor_q12 * 4U * pitch_tenth_mm) >>
+			 G6TS_CLASSIFIER_SHIFT;
+	contact->touch_major = clamp_t(u32, major_tenth_mm, pitch_tenth_mm,
+				       G6TS_MT_AXIS_MAX_TENTH_MM);
+	contact->touch_minor = clamp_t(u32, minor_tenth_mm, pitch_tenth_mm,
+				       contact->touch_major);
+
 	major_axis = max_t(u32, 1U << G6TS_CLASSIFIER_SHIFT,
-			   ((u64)major_axis * G6TS_AXIS_SCALE_Q12) >>
+			   ((u64)sigma_major_q12 * G6TS_AXIS_SCALE_Q12) >>
 			   G6TS_CLASSIFIER_SHIFT);
 	minor_axis = max_t(u32, 1U << G6TS_CLASSIFIER_SHIFT,
-			   ((u64)minor_axis * G6TS_AXIS_SCALE_Q12) >>
+			   ((u64)sigma_minor_q12 * G6TS_AXIS_SCALE_Q12) >>
 			   G6TS_CLASSIFIER_SHIFT);
 	contact->features_q12[7] = div_u64((u64)major_axis <<
 					   G6TS_CLASSIFIER_SHIFT, minor_axis);
@@ -1729,9 +1772,283 @@ static u8 g6ts_classify_contact(struct g6ts_contact *contact)
 	return best_class;
 }
 
+static bool g6ts_contact_touches_edge(const struct g6ts_contact *contact)
+{
+	return contact->min_col == 0 ||
+	       contact->max_col == G6TS_HEAT_COLS - 1 ||
+	       contact->min_row == 0 ||
+	       contact->max_row == G6TS_HEAT_ROWS - 1;
+}
+
+static bool g6ts_is_edge_palm(const struct g6ts_contact *contact,
+			      bool post_classify)
+{
+	unsigned int edge_span = 0;
+
+	if (!contact->touches_edge)
+		return false;
+
+	if (contact->min_col == 0 || contact->max_col == G6TS_HEAT_COLS - 1)
+		edge_span = max_t(unsigned int, edge_span,
+				  contact->max_row - contact->min_row + 1);
+	if (contact->min_row == 0 || contact->max_row == G6TS_HEAT_ROWS - 1)
+		edge_span = max_t(unsigned int, edge_span,
+				  contact->max_col - contact->min_col + 1);
+	if (edge_span >= G6TS_EDGE_PALM_SPAN)
+		return true;
+
+	return post_classify &&
+	       contact->pixels >= G6TS_EDGE_PALM_PIXELS &&
+	       !contact->shape_allowed;
+}
+
+static void g6ts_finalize_component(struct g6ts *ts,
+				    struct g6ts_contact *contact)
+{
+	u32 peak_sig;
+
+	contact->touches_edge = g6ts_contact_touches_edge(contact);
+	contact->x = div_u64(contact->weighted_x * G6TS_LOGICAL_MAX,
+			     (u64)contact->strength * (G6TS_HEAT_COLS - 1));
+	contact->y = div_u64(contact->weighted_y * G6TS_LOGICAL_MAX,
+			     (u64)contact->strength * (G6TS_HEAT_ROWS - 1));
+	contact->output_x = contact->x;
+	contact->output_y = contact->y;
+	if (ts->oled_touch_refinements) {
+		/* Snap boundary contacts without moving the tracking centroid. */
+		contact->snap_x = contact->min_col == contact->max_col &&
+			(contact->min_col == 0 || contact->min_col == G6TS_HEAT_COLS - 1);
+		contact->snap_y = contact->min_row == contact->max_row &&
+			(contact->min_row == 0 || contact->min_row == G6TS_HEAT_ROWS - 1);
+	}
+	peak_sig = G6TS_HEAT_SIGNAL_ZERO -
+		   min_t(u8, contact->peak_value, G6TS_HEAT_SIGNAL_ZERO);
+	contact->pressure = clamp_t(u32,
+				    DIV_ROUND_CLOSEST(peak_sig *
+						      G6TS_MT_PRESSURE_MAX,
+						      G6TS_HEAT_SIGNAL_ZERO),
+				    1U, G6TS_MT_PRESSURE_MAX);
+	contact->sensor_x_q24 = div_u64(contact->weighted_x << 24,
+					contact->strength);
+	contact->sensor_y_q24 = div_u64(contact->weighted_y << 24,
+					contact->strength);
+	if (g6ts_behavior_v2)
+		g6ts_phase76_output_centroid(ts, contact);
+	g6ts_local_peak_counts(ts, contact);
+	contact->features_q12[0] = contact->pixels << G6TS_CLASSIFIER_SHIFT;
+	g6ts_secondary_features(ts, contact);
+	g6ts_geometry_features(ts, contact);
+	contact->features_q12[9] = g6ts_halo_feature(ts, contact);
+	contact->shape_class = g6ts_classify_contact(contact);
+	/* FUN_180049458 permits the classifier's classes zero and two. */
+	contact->shape_allowed = contact->shape_class == 0 ||
+				 contact->shape_class == 2;
+	dev_dbg(&ts->spi->dev,
+		"candidate class=%u allowed=%u pixels=%u edge=%u peaks=%u/%u halo_q12=%d scores=[%lld,%lld,%lld,%lld]\n",
+		contact->shape_class, contact->shape_allowed, contact->pixels,
+		contact->touches_edge, contact->local_peak_count,
+		contact->strong_local_peak_count, contact->features_q12[9],
+		contact->scores_q24[0], contact->scores_q24[1],
+		contact->scores_q24[2], contact->scores_q24[3]);
+}
+
+struct g6ts_split_peak {
+	u8 row;
+	u8 col;
+	u8 strength;
+};
+
+static bool g6ts_peaks_have_valley(const struct g6ts *ts,
+				   const struct g6ts_split_peak *a,
+				   const struct g6ts_split_peak *b)
+{
+	unsigned int min_peak = min_t(unsigned int, a->strength, b->strength);
+	unsigned int min_seg = U8_MAX;
+	unsigned int step;
+
+	for (step = 1; step <= 3; step++) {
+		unsigned int r = ((unsigned int)a->row * (4U - step) +
+				  (unsigned int)b->row * step + 2U) / 4U;
+		unsigned int c = ((unsigned int)a->col * (4U - step) +
+				  (unsigned int)b->col * step + 2U) / 4U;
+		u8 raw = ts->heatmap[r * G6TS_HEAT_COLS + c];
+		unsigned int sig = raw < G6TS_HEAT_SIGNAL_ZERO ?
+				   G6TS_HEAT_SIGNAL_ZERO - raw : 0;
+
+		min_seg = min_t(unsigned int, min_seg, sig);
+	}
+
+	return min_seg * 100U <= min_peak * G6TS_SPLIT_VALLEY_PCT;
+}
+
+/*
+ * Split a merged close-pinch component into separate fingers only when at
+ * least two strong local maxima sit >= 2 sensor cells (~8 mm) apart with a
+ * >= 15% capacitive valley between them.  Flat palms and single fingertips
+ * fail the valley test and remain unsplit.
+ */
+static bool g6ts_try_split_merged_component(struct g6ts *ts,
+					    unsigned int comp_len,
+					    unsigned int *contact_count)
+{
+	static const s8 neighbours[][2] = {
+		{ -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
+	};
+	struct g6ts_split_peak candidates[G6TS_LOCAL_PEAK_CAPACITY];
+	struct g6ts_split_peak selected[G6TS_SPLIT_MAX_PEAKS];
+	unsigned int cand_count = 0, sel_count = 0, split_count = 0;
+	unsigned int i, j, k;
+
+	for (i = 0; i < comp_len && cand_count < G6TS_LOCAL_PEAK_CAPACITY; i++) {
+		unsigned int index = ts->heat_queue[i];
+		unsigned int row = index / G6TS_HEAT_COLS;
+		unsigned int col = index % G6TS_HEAT_COLS;
+		u8 raw = ts->heatmap[index];
+		s32 current_signal;
+		unsigned int lower = 0, near_equal = 0, n;
+		unsigned int equal_index = UINT_MAX;
+		bool is_peak;
+
+		if (raw > G6TS_HEAT_STRONG_MAX)
+			continue;
+		current_signal = g6ts_signal_q12(raw);
+		if (current_signal <= G6TS_LOCAL_PEAK_FLOOR_Q12)
+			continue;
+		for (n = 0; n < ARRAY_SIZE(neighbours); n++) {
+			int nc = (int)col + neighbours[n][0];
+			int nr = (int)row + neighbours[n][1];
+			unsigned int nidx;
+			s32 nsig;
+
+			if (nr < 0 || nr >= G6TS_HEAT_ROWS ||
+			    nc < 0 || nc >= G6TS_HEAT_COLS) {
+				nidx = UINT_MAX;
+				nsig = 0;
+			} else {
+				nidx = nr * G6TS_HEAT_COLS + nc;
+				nsig = g6ts_signal_q12(ts->heatmap[nidx]);
+			}
+			if (current_signal > nsig) {
+				lower++;
+			} else if (current_signal == nsig) {
+				near_equal++;
+				equal_index = nidx;
+			}
+		}
+		is_peak = lower == 4 ||
+			  (lower == 3 && near_equal == 1 && index < equal_index);
+		if (!is_peak)
+			continue;
+
+		candidates[cand_count].row = row;
+		candidates[cand_count].col = col;
+		candidates[cand_count].strength = G6TS_HEAT_SIGNAL_ZERO - raw;
+		cand_count++;
+	}
+
+	if (cand_count < 2)
+		return false;
+
+	/* Sort strongest peaks first. */
+	for (i = 1; i < cand_count; i++) {
+		struct g6ts_split_peak key = candidates[i];
+
+		j = i;
+		while (j > 0 && candidates[j - 1].strength < key.strength) {
+			candidates[j] = candidates[j - 1];
+			j--;
+		}
+		candidates[j] = key;
+	}
+
+	for (i = 0; i < cand_count && sel_count < G6TS_SPLIT_MAX_PEAKS; i++) {
+		bool distinct = true;
+
+		for (j = 0; j < sel_count; j++) {
+			int dr = (int)candidates[i].row - selected[j].row;
+			int dc = (int)candidates[i].col - selected[j].col;
+
+			if ((unsigned int)(dr * dr + dc * dc) <
+			    G6TS_SPLIT_MIN_DIST_SQ ||
+			    !g6ts_peaks_have_valley(ts, &candidates[i],
+						    &selected[j])) {
+				distinct = false;
+				break;
+			}
+		}
+		if (distinct)
+			selected[sel_count++] = candidates[i];
+	}
+
+	if (sel_count < 2)
+		return false;
+
+	for (k = 0; k < sel_count; k++) {
+		struct g6ts_contact sub = {
+			.min_col = G6TS_HEAT_COLS - 1,
+			.min_row = G6TS_HEAT_ROWS - 1,
+			.peak_value = U8_MAX,
+		};
+
+		memset(ts->heat_component, 0, sizeof(ts->heat_component));
+		for (i = 0; i < comp_len; i++) {
+			unsigned int index = ts->heat_queue[i];
+			unsigned int row = index / G6TS_HEAT_COLS;
+			unsigned int col = index % G6TS_HEAT_COLS;
+			unsigned int best_k = 0;
+			unsigned int best_d = UINT_MAX;
+
+			for (j = 0; j < sel_count; j++) {
+				int dr = (int)row - selected[j].row;
+				int dc = (int)col - selected[j].col;
+				unsigned int d = dr * dr + dc * dc;
+
+				if (d < best_d) {
+					best_d = d;
+					best_k = j;
+				}
+			}
+			if (best_k != k)
+				continue;
+
+			ts->heat_component[index] = 1;
+			sub.pixels++;
+			sub.strength += G6TS_HEAT_SIGNAL_ZERO - ts->heatmap[index];
+			sub.weighted_x += (u64)col *
+					  (G6TS_HEAT_SIGNAL_ZERO - ts->heatmap[index]);
+			sub.weighted_y += (u64)row *
+					  (G6TS_HEAT_SIGNAL_ZERO - ts->heatmap[index]);
+			sub.min_col = min_t(u8, sub.min_col, col);
+			sub.max_col = max_t(u8, sub.max_col, col);
+			sub.min_row = min_t(u8, sub.min_row, row);
+			sub.max_row = max_t(u8, sub.max_row, row);
+			sub.peak_value = min_t(u8, sub.peak_value,
+					       ts->heatmap[index]);
+		}
+		if (!sub.pixels || !sub.strength)
+			continue;
+		if (sub.pixels < G6TS_HEAT_MIN_PIXELS &&
+		    sub.peak_value > G6TS_HEAT_STRONG_MAX)
+			continue;
+		g6ts_finalize_component(ts, &sub);
+		if (sub.shape_allowed && !g6ts_is_edge_palm(&sub, false))
+			ts->split_contacts[split_count++] = sub;
+	}
+
+	memset(ts->heat_component, 0, sizeof(ts->heat_component));
+	if (split_count < 2)
+		return false;
+
+	for (i = 0; i < split_count; i++)
+		g6ts_store_contact(ts, &ts->split_contacts[i], contact_count);
+	return true;
+}
+
 static unsigned int g6ts_find_contacts(struct g6ts *ts)
 {
 	unsigned int contact_count = 0;
+	unsigned int max_pixels = ts->oled_touch_refinements ?
+		G6TS_HEAT_MERGED_MAX_PIXELS : G6TS_HEAT_PALM_PIXELS;
 	unsigned int start;
 
 	memset(ts->heat_seen, 0, sizeof(ts->heat_seen));
@@ -1742,7 +2059,7 @@ static unsigned int g6ts_find_contacts(struct g6ts *ts)
 			.min_row = G6TS_HEAT_ROWS - 1,
 			.peak_value = U8_MAX,
 		};
-		unsigned int head = 0, tail = 0;
+		unsigned int head = 0, tail = 0, comp_len, idx;
 
 		if (ts->heat_seen[start] || !g6ts_heat_active(ts, start))
 			continue;
@@ -1791,6 +2108,7 @@ static unsigned int g6ts_find_contacts(struct g6ts *ts)
 			}
 		}
 
+		comp_len = tail;
 		ts->component_total++;
 		if (contact.pixels < G6TS_HEAT_MIN_PIXELS &&
 		    contact.peak_value > G6TS_HEAT_STRONG_MAX) {
@@ -1812,45 +2130,36 @@ static unsigned int g6ts_find_contacts(struct g6ts *ts)
 				}
 			}
 		}
-		if (contact.pixels > G6TS_HEAT_PALM_PIXELS ||
+		if (contact.pixels > max_pixels ||
 		    contact.max_col - contact.min_col + 1 > G6TS_HEAT_PALM_SPAN ||
 		    contact.max_row - contact.min_row + 1 > G6TS_HEAT_PALM_SPAN) {
 			ts->palm_rejections++;
 			continue;
 		}
-		contact.x = div_u64(contact.weighted_x * G6TS_LOGICAL_MAX,
-				    (u64)contact.strength * (G6TS_HEAT_COLS - 1));
-		contact.y = div_u64(contact.weighted_y * G6TS_LOGICAL_MAX,
-				    (u64)contact.strength * (G6TS_HEAT_ROWS - 1));
-		contact.output_x = contact.x;
-		contact.output_y = contact.y;
-		contact.sensor_x_q24 = div_u64(contact.weighted_x << 24,
-					       contact.strength);
-		contact.sensor_y_q24 = div_u64(contact.weighted_y << 24,
-					       contact.strength);
+		if (ts->oled_touch_refinements && contact.pixels >= 6 &&
+		    g6ts_try_split_merged_component(ts, comp_len,
+						    &contact_count))
+			continue;
+
+		if (contact.pixels > G6TS_HEAT_PALM_PIXELS) {
+			ts->palm_rejections++;
+			continue;
+		}
+		contact.touches_edge = g6ts_contact_touches_edge(&contact);
+		if (ts->oled_touch_refinements && g6ts_is_edge_palm(&contact, false)) {
+			ts->palm_rejections++;
+			continue;
+		}
+
 		memset(ts->heat_component, 0, sizeof(ts->heat_component));
-		while (tail)
-			ts->heat_component[ts->heat_queue[--tail]] = 1;
-		if (g6ts_behavior_v2)
-			g6ts_phase76_output_centroid(ts, &contact);
-		g6ts_local_peak_counts(ts, &contact);
-		contact.features_q12[0] =
-			contact.pixels << G6TS_CLASSIFIER_SHIFT;
-		g6ts_secondary_features(ts, &contact);
-		g6ts_geometry_features(ts, &contact);
-		contact.features_q12[9] = g6ts_halo_feature(ts, &contact);
-		contact.shape_class = g6ts_classify_contact(&contact);
-		/* FUN_180049458 permits the classifier's classes zero and two. */
-		contact.shape_allowed = contact.shape_class == 0 ||
-					contact.shape_class == 2;
-		dev_dbg(&ts->spi->dev,
-			"candidate class=%u allowed=%u pixels=%u peaks=%u/%u halo_q12=%d scores=[%lld,%lld,%lld,%lld]\n",
-			contact.shape_class, contact.shape_allowed, contact.pixels,
-			contact.local_peak_count, contact.strong_local_peak_count,
-			contact.features_q12[9], contact.scores_q24[0],
-			contact.scores_q24[1], contact.scores_q24[2],
-			contact.scores_q24[3]);
+		for (idx = 0; idx < comp_len; idx++)
+			ts->heat_component[ts->heat_queue[idx]] = 1;
+		g6ts_finalize_component(ts, &contact);
 		memset(ts->heat_component, 0, sizeof(ts->heat_component));
+		if (ts->oled_touch_refinements && g6ts_is_edge_palm(&contact, true)) {
+			ts->palm_rejections++;
+			continue;
+		}
 		g6ts_store_contact(ts, &contact, &contact_count);
 	}
 
@@ -2212,6 +2521,13 @@ static void g6ts_update_track(struct g6ts_track *track,
 		track->output_y = g6ts_filter_coordinate(track->output_y,
 							 contact->y);
 	}
+	if (contact->snap_x)
+		track->output_x = contact->x;
+	if (contact->snap_y)
+		track->output_y = contact->y;
+	track->touch_major = contact->touch_major;
+	track->touch_minor = contact->touch_minor;
+	track->pressure = contact->pressure;
 	track->strength = contact->strength;
 	track->pixels = contact->pixels;
 	track->shape_class = contact->shape_class;
@@ -2245,7 +2561,10 @@ static int g6ts_new_track(struct g6ts *ts,
 		track->output_y = g6ts_behavior_v2 ? contact->output_y : contact->y;
 		track->sensor_x_q24 = contact->sensor_x_q24;
 		track->sensor_y_q24 = contact->sensor_y_q24;
-		track->strength = contact->strength;
+		track->touch_major = contact->touch_major;
+	track->touch_minor = contact->touch_minor;
+	track->pressure = contact->pressure;
+	track->strength = contact->strength;
 		track->pixels = contact->pixels;
 		track->shape_class = contact->shape_class;
 		track->age = 1;
@@ -2306,11 +2625,67 @@ g6ts_create_unmatched_tracks(struct g6ts *ts, unsigned int count,
 	return current_slots;
 }
 
+static unsigned long g6ts_duplicate_slots(struct g6ts *ts,
+					unsigned long current_slots)
+{
+	const u32 x_scale = G6TS_WINDOWS_ASSIGN_X_SCALE_Q24;
+	const u32 y_scale = G6TS_WINDOWS_ASSIGN_Y_SCALE_Q24;
+	unsigned long suppressed_slots = 0;
+	unsigned int i, j;
+
+	/*
+	 * Suppress duplicate sub-blobs whose physical centers lie within 6 mm
+	 * on the same frame. Keep the older finger to stabilize tracking IDs.
+	 */
+	for (i = 0; i < G6TS_MAX_CONTACTS; i++) {
+		const struct g6ts_track *first = &ts->tracks[i];
+		u16 first_x, first_y;
+
+		if (!first->active || !first->confirmed ||
+		    !(current_slots & BIT(i)) || (suppressed_slots & BIT(i)))
+			continue;
+		first_x = g6ts_windows_assignment_coordinate(first->sensor_x_q24,
+							     x_scale);
+		first_y = g6ts_windows_assignment_coordinate(first->sensor_y_q24,
+							     y_scale);
+		for (j = i + 1; j < G6TS_MAX_CONTACTS; j++) {
+			const struct g6ts_track *second = &ts->tracks[j];
+			u16 second_x, second_y;
+			s32 dx, dy;
+
+			if (!second->active || !second->confirmed ||
+			    !(current_slots & BIT(j)) ||
+			    (suppressed_slots & BIT(j)))
+				continue;
+			second_x = g6ts_windows_assignment_coordinate(second->sensor_x_q24,
+								      x_scale);
+			second_y = g6ts_windows_assignment_coordinate(second->sensor_y_q24,
+								      y_scale);
+			dx = (s32)first_x - second_x;
+			dy = (s32)first_y - second_y;
+			if ((u32)(dx * dx + dy * dy) >=
+			    G6TS_DUPLICATE_MERGE_DIST_SQ)
+				continue;
+
+			if (second->age > first->age) {
+				suppressed_slots |= BIT(i);
+				break;
+			}
+			suppressed_slots |= BIT(j);
+		}
+	}
+
+	return suppressed_slots;
+}
+
 static void g6ts_collect_linux_contacts(struct g6ts *ts,
 					unsigned long current_slots)
 {
 	unsigned int reported = 0;
 	unsigned int i;
+
+	if (ts->oled_touch_refinements)
+		current_slots &= ~g6ts_duplicate_slots(ts, current_slots);
 
 	for (i = 0; i < G6TS_MAX_CONTACTS; i++) {
 		struct g6ts_track *track = &ts->tracks[i];
@@ -2323,6 +2698,11 @@ static void g6ts_collect_linux_contacts(struct g6ts *ts,
 		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
 		touchscreen_report_pos(ts->input, &ts->prop, track->output_x,
 				       track->output_y, true);
+		if (ts->oled_touch_refinements) {
+			input_report_abs(ts->input, ABS_MT_TOUCH_MAJOR, track->touch_major);
+			input_report_abs(ts->input, ABS_MT_TOUCH_MINOR, track->touch_minor);
+			input_report_abs(ts->input, ABS_MT_PRESSURE, track->pressure);
+		}
 		reported++;
 	}
 	input_mt_sync_frame(ts->input);
@@ -4001,6 +4381,7 @@ static int g6ts_probe(struct spi_device *spi)
 	if (!ts->body)
 		return -ENOMEM;
 	ts->spi = spi;
+	ts->oled_touch_refinements = of_machine_is_compatible("microsoft,denali-oled");
 	ts->heat_abi_enabled =
 		IS_ENABLED(CONFIG_TOUCHSCREEN_MSHW0485_HEAT_FRAME) &&
 		of_property_read_bool(spi->dev.of_node,
@@ -4082,6 +4463,15 @@ static int g6ts_probe(struct spi_device *spi)
 			     G6TS_LOGICAL_MAX, 0, 0);
 	input_set_abs_params(ts->input, ABS_MT_POSITION_Y, 0,
 			     G6TS_LOGICAL_MAX, 0, 0);
+	if (ts->oled_touch_refinements) {
+		input_set_abs_params(ts->input, ABS_MT_TOUCH_MAJOR, 0,
+				     G6TS_MT_AXIS_MAX_TENTH_MM, 0, 0);
+		input_abs_set_res(ts->input, ABS_MT_TOUCH_MAJOR, G6TS_MT_AXIS_RES);
+		input_set_abs_params(ts->input, ABS_MT_TOUCH_MINOR, 0,
+				     G6TS_MT_AXIS_MAX_TENTH_MM, 0, 0);
+		input_abs_set_res(ts->input, ABS_MT_TOUCH_MINOR, G6TS_MT_AXIS_RES);
+		input_set_abs_params(ts->input, ABS_MT_PRESSURE, 0, G6TS_MT_PRESSURE_MAX, 0, 0);
+	}
 	touchscreen_parse_properties(ts->input, true, &ts->prop);
 	ret = input_mt_init_slots(ts->input, G6TS_MAX_CONTACTS,
 				  INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED |

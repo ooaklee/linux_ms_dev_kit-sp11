@@ -1,3 +1,12 @@
+linux-qcom-x1e (7.3.8-jg-1sp11v2) stonking; urgency=medium
+
+  * Add an experimental Denali OLED touch refinement build with Geoca's
+    edge snapping, close-contact splitting, duplicate suppression, edge
+    palm rejection and estimated multitouch contact axes.
+  * Carry forward the IPTSD pen path.
+
+ -- Leon Silcott <leon@boasi.io>  Wed, 23 Dec 2026 06:09:07 -0000
+
 linux-qcom-x1e (7.3.8-jg-1sp11v1) stonking; urgency=medium
 
   * Sync the SP11 default branch with jglathe's 7.3.8-jg-1 series
