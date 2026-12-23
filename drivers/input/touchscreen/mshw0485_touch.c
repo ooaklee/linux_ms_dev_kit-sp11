@@ -2654,8 +2654,13 @@ static unsigned long g6ts_duplicate_slots(const struct g6ts *ts,
 						      y_scale);
 		for_each_set_bit(i, &kept, G6TS_MAX_CONTACTS) {
 			const struct g6ts_track *track = &ts->tracks[i];
-			s32 dx = x - g6ts_windows_assignment_coordinate(track->sensor_x_q24, x_scale);
-			s32 dy = y - g6ts_windows_assignment_coordinate(track->sensor_y_q24, y_scale);
+			u16 track_x, track_y;
+			s32 dx, dy;
+
+			track_x = g6ts_windows_assignment_coordinate(track->sensor_x_q24, x_scale);
+			track_y = g6ts_windows_assignment_coordinate(track->sensor_y_q24, y_scale);
+			dx = x - track_x;
+			dy = y - track_y;
 
 			if (dx * dx + dy * dy < G6TS_DUPLICATE_MERGE_DIST_SQ)
 				break;
