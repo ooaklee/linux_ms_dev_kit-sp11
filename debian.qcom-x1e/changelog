@@ -1,3 +1,10 @@
+linux-qcom-x1e (7.3.8-jg-1sp11v3) stonking; urgency=medium
+
+  * Preserve the original capacitive contact while classifying proposed
+    split contacts in the experimental Denali OLED touch driver.
+
+ -- Leon Silcott <leon@boasi.io>  Wed, 23 Dec 2026 07:05:45 -0000
+
 linux-qcom-x1e (7.3.8-jg-1sp11v2) stonking; urgency=medium
 
   * Add an experimental Denali OLED touch refinement build with Geoca's

@@ -1896,6 +1896,7 @@ static bool g6ts_try_split_merged_component(struct g6ts *ts,
 	};
 	struct g6ts_split_peak candidates[G6TS_LOCAL_PEAK_CAPACITY];
 	struct g6ts_split_peak selected[G6TS_SPLIT_MAX_PEAKS];
+	u16 component[G6TS_HEAT_MERGED_MAX_PIXELS];
 	unsigned int cand_count = 0, sel_count = 0, split_count = 0;
 	unsigned int i, j, k;
 
@@ -1983,6 +1984,8 @@ static bool g6ts_try_split_merged_component(struct g6ts *ts,
 	if (sel_count < 2)
 		return false;
 
+	/* Secondary classification reuses heat_queue as its BFS scratch. */
+	memcpy(component, ts->heat_queue, array_size(comp_len, sizeof(*component)));
 	for (k = 0; k < sel_count; k++) {
 		struct g6ts_contact sub = {
 			.min_col = G6TS_HEAT_COLS - 1,
@@ -1992,7 +1995,7 @@ static bool g6ts_try_split_merged_component(struct g6ts *ts,
 
 		memset(ts->heat_component, 0, sizeof(ts->heat_component));
 		for (i = 0; i < comp_len; i++) {
-			unsigned int index = ts->heat_queue[i];
+			unsigned int index = component[i];
 			unsigned int row = index / G6TS_HEAT_COLS;
 			unsigned int col = index % G6TS_HEAT_COLS;
 			unsigned int best_k = 0;
@@ -2036,8 +2039,10 @@ static bool g6ts_try_split_merged_component(struct g6ts *ts,
 	}
 
 	memset(ts->heat_component, 0, sizeof(ts->heat_component));
-	if (split_count < 2)
+	if (split_count < 2) {
+		memcpy(ts->heat_queue, component, array_size(comp_len, sizeof(*component)));
 		return false;
+	}
 
 	for (i = 0; i < split_count; i++)
 		g6ts_store_contact(ts, &ts->split_contacts[i], contact_count);
