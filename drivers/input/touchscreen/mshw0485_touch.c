@@ -2625,57 +2625,46 @@ g6ts_create_unmatched_tracks(struct g6ts *ts, unsigned int count,
 	return current_slots;
 }
 
-static unsigned long g6ts_duplicate_slots(struct g6ts *ts,
-					unsigned long current_slots)
+static unsigned long g6ts_duplicate_slots(const struct g6ts *ts,
+					 unsigned long current_slots)
 {
 	const u32 x_scale = G6TS_WINDOWS_ASSIGN_X_SCALE_Q24;
 	const u32 y_scale = G6TS_WINDOWS_ASSIGN_Y_SCALE_Q24;
-	unsigned long suppressed_slots = 0;
-	unsigned int i, j;
+	unsigned long eligible = 0, kept = 0;
+	unsigned int i;
 
-	/*
-	 * Suppress duplicate sub-blobs whose physical centers lie within 6 mm
-	 * on the same frame. Keep the older finger to stabilize tracking IDs.
-	 */
-	for (i = 0; i < G6TS_MAX_CONTACTS; i++) {
-		const struct g6ts_track *first = &ts->tracks[i];
-		u16 first_x, first_y;
+	for_each_set_bit(i, &current_slots, G6TS_MAX_CONTACTS)
+		if (ts->tracks[i].active && ts->tracks[i].confirmed)
+			eligible |= BIT(i);
 
-		if (!first->active || !first->confirmed ||
-		    !(current_slots & BIT(i)) || (suppressed_slots & BIT(i)))
-			continue;
-		first_x = g6ts_windows_assignment_coordinate(first->sensor_x_q24,
-							     x_scale);
-		first_y = g6ts_windows_assignment_coordinate(first->sensor_y_q24,
-							     y_scale);
-		for (j = i + 1; j < G6TS_MAX_CONTACTS; j++) {
-			const struct g6ts_track *second = &ts->tracks[j];
-			u16 second_x, second_y;
-			s32 dx, dy;
+	current_slots = eligible;
+	while (eligible) {
+		unsigned int oldest = __ffs(eligible);
+		u16 x, y;
 
-			if (!second->active || !second->confirmed ||
-			    !(current_slots & BIT(j)) ||
-			    (suppressed_slots & BIT(j)))
-				continue;
-			second_x = g6ts_windows_assignment_coordinate(second->sensor_x_q24,
-								      x_scale);
-			second_y = g6ts_windows_assignment_coordinate(second->sensor_y_q24,
-								      y_scale);
-			dx = (s32)first_x - second_x;
-			dy = (s32)first_y - second_y;
-			if ((u32)(dx * dx + dy * dy) >=
-			    G6TS_DUPLICATE_MERGE_DIST_SQ)
-				continue;
+		/* Older contacts win. Slot order breaks ties between equal ages. */
+		for_each_set_bit(i, &eligible, G6TS_MAX_CONTACTS)
+			if (ts->tracks[i].age > ts->tracks[oldest].age)
+				oldest = i;
+		eligible &= ~BIT(oldest);
 
-			if (second->age > first->age) {
-				suppressed_slots |= BIT(i);
+		x = g6ts_windows_assignment_coordinate(ts->tracks[oldest].sensor_x_q24,
+						      x_scale);
+		y = g6ts_windows_assignment_coordinate(ts->tracks[oldest].sensor_y_q24,
+						      y_scale);
+		for_each_set_bit(i, &kept, G6TS_MAX_CONTACTS) {
+			const struct g6ts_track *track = &ts->tracks[i];
+			s32 dx = x - g6ts_windows_assignment_coordinate(track->sensor_x_q24, x_scale);
+			s32 dy = y - g6ts_windows_assignment_coordinate(track->sensor_y_q24, y_scale);
+
+			if (dx * dx + dy * dy < G6TS_DUPLICATE_MERGE_DIST_SQ)
 				break;
-			}
-			suppressed_slots |= BIT(j);
 		}
+		if (i == G6TS_MAX_CONTACTS)
+			kept |= BIT(oldest);
 	}
 
-	return suppressed_slots;
+	return current_slots & ~kept;
 }
 
 static void g6ts_collect_linux_contacts(struct g6ts *ts,
