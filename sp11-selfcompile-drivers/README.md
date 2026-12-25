@@ -7,7 +7,7 @@ so SP11 owners can build and install the camera/retimer drivers without
 rebuilding the whole kernel.
 
 Verified against kernel ABI **`7.3.0-jg-1sp11v7-qcom-x1e`** (see the
-[v7 release](https://github.com/ooaklee/linux_ms_dev_kit-sp11/releases/tag/v7.3.0-jg-1sp11v7)).
+[v7 release](https://github.com/ooaklee/linux-surface-pro-11-oe/releases/tag/v7.3.0-jg-1sp11v7)).
 
 ## What works
 
@@ -57,7 +57,7 @@ each. Copy them to the device afterwards.
 Prerequisites:
 
 - The kernel itself (`linux-image-7.3.0-jg-1sp11v7-qcom-x1e`) booted —
-  from the [v7 release](https://github.com/ooaklee/linux_ms_dev_kit-sp11/releases/tag/v7.3.0-jg-1sp11v7) assets.
+  from the [v7 release](https://github.com/ooaklee/linux-surface-pro-11-oe/releases/tag/v7.3.0-jg-1sp11v7) assets.
 - Its two header debs installed:
   `linux-headers-7.3.0-jg-1sp11v7-qcom-x1e` and
   `linux-qcom-x1e-headers-7.3.0-jg-1sp11v7` (both attached to the
